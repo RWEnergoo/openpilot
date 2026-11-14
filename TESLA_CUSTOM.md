@@ -437,6 +437,45 @@ vEgo, latActive, the angle we command, the actual angle, torque and steeringPres
 the reverse-to-drive happens at the *start* of a route where the log already opens in `drive`.
 Scanning finished routes for an `R -> D` pair finds nothing.
 
+## Fixed: a Tesla OTA silently switching off openpilot longitudinal
+
+2026-11-14, reported as "sign recognition stopped working since a Tesla update". The car was
+innocent - in the drive the driver pointed at, it read the signs perfectly:
+
+```
+ 0.0  carStateSP.speedLimit 70  ->  resolver 70, final 75 (margin +5)
+26.7  carStateSP.speedLimit 50  ->  resolver 50, final 55
+```
+
+What had changed was on our side: `carParamsSP.flags` was **2661** instead of 6757. That is
+exactly 4096 short - `SPEED_LIMIT_PULSE` - because the flag is gated on
+`CP.openpilotLongitudinalControl`, and that was `False`. The toggle itself was untouched
+(`TeslaSpeedLimitPulse = 1`); what was gone was `AlphaLongitudinalEnabled`, the param behind
+openpilot longitudinal.
+
+**How it disappeared**, dated from the routes (same commit either side, so not a code change):
+
+```
+2d7  13-11 13:56  fingerprint TESLA_MODEL_3  alphaParam b'1'       opLong True
+2d8  13-11 14:14  no carParams at all        alphaParam b'1'       opLong ?
+2d9  13-11 14:23  fingerprint TESLA_MODEL_3  alphaParam ontbreekt  opLong False
+```
+
+Route `2d8` is the OTA: the ECUs do not answer, openpilot comes up without a fingerprint, and
+`selfdrived`'s "cleanup old params" then fires on a CarParams that has no car in it:
+
+```python
+if not self.CP.alphaLongitudinalAvailable:
+  self.params.remove("AlphaLongitudinalEnabled")
+```
+
+One unrecognised drive is enough to throw away a persistent setting for good, silently, with no
+alert - and everything behind openpilot longitudinal goes with it. Guarded on `car_recognized`,
+which is computed on the line above it anyway.
+
+**Worth remembering:** after any Tesla OTA, check `carParamsSP.flags` before suspecting the
+feature itself. The flag word tells you in one number which of our features actually came up.
+
 ## Updating from upstream sunnypilot
 This branch does **not** track upstream automatically. To pull in new sunnypilot master:
 merge `sunnypilot/sunnypilot@master` into `tesla-custom` (and rebase the opendbc fork onto the

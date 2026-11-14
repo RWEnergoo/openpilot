@@ -126,7 +126,11 @@ class SelfdriveD:
     car_recognized = self.CP.brand != 'mock'
 
     # cleanup old params
-    if not self.CP.alphaLongitudinalAvailable:
+    # sunnypilot: only when we actually know the car. A Tesla OTA leaves the ECUs unresponsive
+    # for a drive, openpilot comes up without a fingerprint, and this then threw away the
+    # driver's persistent setting - taking openpilot longitudinal and everything behind it with
+    # it, silently, for every drive after. Measured on route 00000002d8, 2026-11-13.
+    if car_recognized and not self.CP.alphaLongitudinalAvailable:
       self.params.remove("AlphaLongitudinalEnabled")
 
     self.CS_prev = car.CarState.new_message()
