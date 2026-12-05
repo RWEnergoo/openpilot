@@ -476,6 +476,41 @@ which is computed on the line above it anyway.
 **Worth remembering:** after any Tesla OTA, check `carParamsSP.flags` before suspecting the
 feature itself. The flag word tells you in one number which of our features actually came up.
 
+## The 2026-12-05 merge, and what the tests caught
+
+256 commits upstream, 165 in opendbc. Two things are worth keeping.
+
+**Upstream moved the safety globals into structs** (`safety.gas_pressed`,
+`safety_setup.tesla_fsd_14`) and added `disengage_on_press()`. Our three safety changes were
+rebuilt in that idiom rather than forced through hunk by hunk: the soft gas threshold is a
+`SafetySetup` field, its latch a `SafetyState` field, and the MADS steering-override carve-out
+sits around upstream's helper while still updating `steering_disengage_prev`.
+
+**git auto-merged one of our lines onto a global that no longer exists.** In `mads.h`:
+
+```c
+m_mads_state.pause_lateral_on_steering_override = ...   // no conflict, would not compile
+```
+
+No marker, no warning. After resolving the real conflicts, sweep the whole file for the old
+spelling - `grep -n '(?<![\w.])m_mads_state'` found exactly one.
+
+**Mutation testing found a real gap in our own line.** `safety.h:335`, the mask 8192 changed to
+8193, survived all 11959 tests: our tests only ever ran that line with `alternative_experience`
+at 0 or at exactly our bit, and both read the same through a wider mask. So nothing noticed the
+carve-out reacting to a bit that is not ours - and a flag landing on bit 0 later would have
+quietly stopped a steering override from dropping controls.
+`test_steering_override_pause_keys_on_its_own_bit` closes it. Note `disengage_on_press` acts on
+the rising edge: release the override between iterations or the second pass tests nothing.
+
+**What ran on the comma, and what did not.** Safety suite 11964 tests twice, 100% line coverage
+(2742/2742), mutation 2128/2128 killed, Tesla safety 480, and on the built device tree
+`test_monitoring` (21), the selfdrived tests, the sunnypilot controls tests and our own - 132
+plus 6. **Not run:** `test_custom_cruise` and `test_cruise_speed`, which import the MPC through
+`longitudinal_mpc_lib.acados_ocp_solver_pyx`. That `.so` is built into the gitignored
+`c_generated_code/`, so a plain `PYTHONPATH=/data/openpilot` cannot import it. That arrangement
+predates this merge, so it is a test-bench limit, not a regression - but it is a gap.
+
 ## Updating from upstream sunnypilot
 This branch does **not** track upstream automatically. To pull in new sunnypilot master:
 merge `sunnypilot/sunnypilot@master` into `tesla-custom` (and rebase the opendbc fork onto the
