@@ -239,7 +239,12 @@ class UIStateSP:
       self.params.remove("EnforceTorqueControl")
       self.params.remove("NeuralNetworkLateralControl")
       self.params.remove("LateralJerkTorqueController")
-      self.params.remove("AlphaLongitudinalEnabled")
+      # sunnypilot: AlphaLongitudinalEnabled is deliberately NOT cleared here. CarParams is
+      # missing on the first boot after a reset or a fresh install, and "we don't know the car
+      # yet" is not "the car can't do this" - clearing it threw away a persistent setting the
+      # driver had to confirm, silently and for good. card.py re-checks it against the real car
+      # on every drive (get_car(..., alpha_long_allowed, ...)), and the branch above still
+      # clears it once CarParams says the car does not support it.
 
     # ICBM: clear if not available or if full longitudinal control is active
     if self.CP_SP is not None:

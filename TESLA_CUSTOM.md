@@ -91,34 +91,71 @@ New params: `TeslaButtonCancels`, `TeslaSteerOverridePauses`, `TeslaSteerOverrid
 
 ## Testing
 
-**The comma is the test bench.** GitHub Actions on the fork stopped delivering events after
-2026-10-11 - no run of any workflow on any event since, including a push straight to `master`,
-with Actions enabled and the workflow active - so the safety suite runs on the device instead.
-It has gcc, clang and a working python; `libsafety_py` compiles `safety.c` itself with `cc` and
-`-Werror`, so scons is not needed. Work outside `/data/openpilot` so the installed code is never touched:
+**The laptop's WSL is the test bench; the comma is the final check.** GitHub Actions on the
+fork stopped delivering events after 2026-10-11 - no run of any workflow on any event since,
+including a push straight to `master`, with Actions enabled and the workflow active - so the
+safety suite runs locally. Since 2026-12-06 the full gate runs in WSL Ubuntu in about two
+minutes, against ten on the device, and it is the only place the coverage gate still works:
+AGNOS now ships clang as `cc` with no `gcov`, so `gcovr` on the comma finds no coverage data
+and quietly reports 0%.
 
 ```bash
-git clone --depth 1 -b tesla-custom https://github.com/RWEnergoo/opendbc.git /data/opendbc-test
-/usr/local/venv/bin/python3 -m pip install --target /data/pylibs gcovr   # once
-export PYTHONPATH=/data/opendbc-test:/data/pylibs
-cd /data/opendbc-test
-SAFETY_COVERAGE=0 /usr/local/venv/bin/python3 -m unittest discover -s opendbc/safety/tests -t .
+# once: everything the suite imports. The repo is not built, so this is pure python.
+pip3 install --user --break-system-packages cffi numpy pycapnp gcovr     tree_sitter tree_sitter_c pytest parameterized hypothesis tqdm pycryptodome
+cp -a "/mnt/c/code/Claude local/sunnypilot/opendbc_repo" ~/bench/opendbc_repo
+
+cd ~/bench/opendbc_repo && export PYTHONPATH=$HOME/bench/opendbc_repo PATH="$HOME/.local/bin:$PATH"
+SAFETY_COVERAGE=0 python3 -m unittest discover -s opendbc/safety/tests -t .   # UBSan round
 rm -f opendbc/safety/tests/libsafety/*.gcda opendbc/safety/tests/libsafety/*.gcno
-SAFETY_COVERAGE=1 /usr/local/venv/bin/python3 -m unittest discover -s opendbc/safety/tests -t .
-cd opendbc/safety/tests && /usr/local/venv/bin/python3 -m gcovr -r /data/opendbc-test/opendbc/safety/   --gcov-executable gcov -d --fail-under-line=100 -e "^libsafety"
+SAFETY_COVERAGE=1 python3 -m unittest discover -s opendbc/safety/tests -t .   # coverage round
+cd opendbc/safety/tests && python3 -m gcovr -r "$HOME/bench/opendbc_repo/opendbc/safety/"     --gcov-executable gcov -d --fail-under-line=100 --fail-under-branch=100     --txt-metric branch -e '^libsafety'
+cd ~/bench/opendbc_repo && python3 opendbc/safety/tests/mutation.py -j "$(nproc)"
+python3 -m pytest opendbc/sunnypilot/car/tesla -q     # our own Tesla code
 ```
 
-Traps: **not** `/data/tmp` - manager wipes it on boot, so a test bench put there is gone after
-the first reboot. The device's capnp and zstandard live in `/usr/local/venv/bin/python3`, not
-`/usr/bin/python3`. `python -m venv` fails there on the pip bootstrap but still writes the bin
-symlinks, so a half-built venv runs and reports a handful of import errors that look like test
-failures - install with `--target` instead.
+**The dependency wall is only two packages deep.** Every earlier attempt at a local bench died
+here. The full list is above; the two that actually block are `numpy` and `pycapnp`, and
+pycapnp now ships a wheel for python 3.14, which is most likely why this failed before and
+works now. Nothing needs `sudo`, nothing needs scons, and the repo does not have to be built.
 
+**Expect 17 pre-existing failures** from `pytest opendbc/sunnypilot` in this bench (honda,
+hyundai, `test_car_list`, `test_has_bsm`). They are not yours: the repo is unbuilt, so the
+capnp schemas are not compiled and a struct field arrives as `object`
+(`TypeError: unsupported operand type(s) for |=: 'object' and 'int'`). Confirm by running the
+same command against `git archive HEAD` in a second directory - the counts match exactly.
+Our own `opendbc/sunnypilot/car/tesla` passes clean.
+
+**The openpilot side still runs on the comma**, since the openpilot tree is not in the bench.
+After a factory reset there is no pytest on the device:
+
+```bash
+/usr/local/venv/bin/python -m pip install --target /data/pylibs pytest
+cd /data/openpilot && TMPDIR=/data/sptmp PYTHONPATH=/data/openpilot:/data/pylibs   /usr/local/venv/bin/python -m pytest openpilot/sunnypilot/selfdrive -q
+```
+
+Traps on the comma: **always set `TMPDIR` off `/tmp`** - it is a 150 MB tmpfs and
+`_build_libsafety` leaks one `.so` per build into it, which is what bricked the device on
+2026-12-05. **Not** `/data/tmp` either - manager wipes it on boot. Set `SAFETY_UBSAN_TRAP=1`,
+because the device has no UBSan runtime and the link fails on
+`__ubsan_handle_function_type_mismatch_abort` without it. The device's capnp and zstandard live
+in `/usr/local/venv/bin/python`, not `/usr/bin/python3`, and there is no `python` on PATH at
+all. `python -m venv` fails on the pip bootstrap but still writes the bin symlinks, so a
+half-built venv runs and reports import errors that look like test failures - install with
+`--target` instead.
+
+**A dropped ssh connection kills whatever it started.** The coverage round died that way on
+2026-12-06 and reported exit 255, which looks exactly like a test failure and is not one. Run
+long jobs from the bench, or detach them.
+
+- opendbc safety suite, full gate in WSL 2026-12-06 after the lateral-mismatch fix: **green**.
+  11979 tests twice (UBSan round and coverage round, ~37 s each), `gcovr` 2240/2240 branches at
+  100% line and branch, `sunnypilot/mads.h` 66/66. The same suite ran green on the comma the
+  same day at 11969 tests in 538 s.
 - opendbc safety suite + 100% line coverage, run on the comma 2026-10-31 after the upstream
   merge: **green**. 9010 tests twice (UBSan round and coverage round), `modes/tesla.h` 193/193,
   `sunnypilot/mads.h` 113/113, total 2715/2715.
-- Safety mutation tests, same run: **green**. 3075 mutants, 3075 killed, 0 survived, 0 infra
-  errors, 591 s on the device. They need `tree_sitter` and `tree_sitter_c` on top of the above,
+- Safety mutation tests, WSL 2026-12-06: **green**. 2128 mutants, 2128 killed, 0 survived,
+  0 infra errors, 30 s. Earlier on the device: 3075 mutants, 3075 killed, 591 s. They need `tree_sitter` and `tree_sitter_c` on top of the above,
   same `--target` install, then `python opendbc/safety/tests/mutation.py`.
 - Our own tests live in `opendbc/safety/tests/test_tesla.py` and `opendbc/safety/tests/mads_common.py`.
 
@@ -140,6 +177,8 @@ Road test status (Model 3 Highland HW4, comma 4, WITH vehicle bus):
 | Driver side override (auto / left / right) | ✅ set to left after the automatic decision kept flipping to RHD and knocking monitoring back to wheel touch |
 | Upstream merge (157 commits, Experimental Mode removed upstream, FSD 14 steering control type swapped) | ✅ validated on the road after two crash fixes in the tilt handling |
 | Tesla tilt gestures after that merge | ✅ short press still steps the following distance; the Experimental Mode hold is gone because the feature is gone upstream |
+| Lateral handed back after a steering override (panda side) | ⏳ **Awaiting road test** — the flag now survives the safety-mode set, panda flashed 2026-12-06 18:55. Watch for `Controls Mismatch: Lateral` after a firm override |
+| Alpha longitudinal surviving a boot with no CarParams | ⏳ **Awaiting road test** — check `carParamsSP.flags` is 6757, not 2657, after the next cold start |
 
 ## Tried and dropped: muting the EU ISA speed chime
 
@@ -510,6 +549,109 @@ plus 6. **Not run:** `test_custom_cruise` and `test_cruise_speed`, which import 
 `longitudinal_mpc_lib.acados_ocp_solver_pyx`. That `.so` is built into the gitignored
 `c_generated_code/`, so a plain `PYTHONPATH=/data/openpilot` cannot import it. That arrangement
 predates this merge, so it is a test-bench limit, not a regression - but it is a gap.
+
+## Fixed: the panda never handing lateral back after a steering override
+
+2026-12-06, reported as "HARD CRASH LATERAL ASSIST - once the comma wants the wheel back, it
+goes wrong". On screen it is not a crash but a safety alert, 1203 times in one segment:
+
+```
+[critical] TAKE CONTROL IMMEDIATELY | Controls Mismatch: Lateral | state=disabled
+```
+
+openpilot and the panda disagreed about lateral for 2 s, which is what
+`mads.py` turns into `controlsMismatchLateral`. From route `00000004` segment 9:
+
+```
+548.4  CA=True  CAL=True    MADS enabled, lat=True
+549.3  brake    CA=False CAL=True     <- lateral only, as designed
+550.5  override CAL=False             <- panda pauses lateral
+550.8  MADS enabled, lat=True         <- openpilot resumes
+       ... panda CAL stays False ...
+552.8  MADS disabled                  <- 2 s of disagreement, alert
+557.7  cruise re-engaged -> CAL=True  <- only an engage brings it back
+```
+
+The raw EPS frame shows a clean release, so the falling edge was there:
+
+```
+550.46  handsOn=3  -> steering_disengage=True
+550.76  handsOn=0  -> steering_disengage=False
+```
+
+**The cause is in `set_hooks_copy()`, and it came in with the December merge.** Upstream now
+wipes the whole `SafetyState` struct in one go and rebuilds the MADS flags through
+`mads_set_system_state(enabled, disengage_lateral_on_brake, pause_lateral_on_brake)`. That
+function knows three flags. Ours is a fourth, `pause_lateral_on_steering_override`, so it was
+dropped on every safety-mode set. Before the merge the same function reset globals one at a
+time and never touched it, which is why this worked for months and broke silently.
+
+With the flag false, the branch in `m_update_control_state()` that *takes* lateral away still runs
+(it is not gated), but the branch that *gives it back* on release sits behind the flag and is
+skipped. The panda pauses and never resumes; openpilot's own MADS does resume; mismatch.
+
+Fix: carry the flag across the reset, exactly like the other three.
+
+**Why it only crashed sometimes:** the panda keys on `handsOnLevel >= 3`. A light correction
+never reaches that, so the panda never pauses, so there is nothing to hand back. The driver
+noticed this before the log did - "after a small correction it takes over right away".
+
+**A sharp edge left in place:** the release path only re-requests lateral when
+`pending_reasons` holds *exactly* `STEERING_DISENGAGE`. Anything else that calls
+`mads_exit_controls()` while lateral is already paused - a lagging rx check adds
+`MADS_DISENGAGE_REASON_LAG` from `tick_copy()` at 1 Hz - leaves a second bit set, and then only
+a fresh engage brings lateral back. That is upstream's design and `pause_lateral_on_brake` has
+the same edge, so it is left alone; it was not what bit us here (`safetyRxChecksInvalid` was
+false throughout the segment). Worth remembering if a mismatch ever shows up that this fix does
+not explain.
+
+Regression test: `test_steering_override_pause_survives_the_safety_mode_set` replays the real
+order - alternative experience, then safety mode, then override, then release. It fails on the
+flag itself without the fix, so it cannot pass for the wrong reason. Our older tests all set
+the alternative experience *after* `set_safety_hooks`, which is why they stayed green while the
+car did not.
+
+## Fixed: the first boot after a reset throwing away the alpha longitudinal toggle
+
+2026-12-06, same day, two symptoms: the following-distance / driving-behaviour tilt did
+nothing, and sign following was gone again. Both come from one missing param, and the chain is
+the same one as the OTA case above:
+
+```
+AlphaLongitudinalEnabled missing  ->  openpilotLongitudinalControl False
+                                  ->  carParamsSP.flags 2657 instead of 6757 (no SPEED_LIMIT_PULSE)
+                                  ->  the tilt's personality stepping sits behind
+                                      `if self.CP.openpilotLongitudinalControl:` and does nothing
+```
+
+This time it was a **third** path, which the `car_recognized` guard in `selfdrived.py` does not
+cover. `UIStateSP._enforce_constraints()`:
+
+```python
+else:
+  # No CarParams: clear all car-dependent params as safety default
+  ...
+  self.params.remove("AlphaLongitudinalEnabled")
+```
+
+`self.CP` comes from `CarParamsPersistent`, which does not exist on the first boot after a
+factory reset or a fresh install. "We do not know the car yet" is not "the car cannot do this",
+and the setting is gone for good.
+
+Fix: leave that one param alone in the unknown-car branch. The torque settings around it still
+clear - they are derived and cheap to rebuild. `card.py` re-checks the toggle against the real
+car every drive (`get_car(..., alpha_long_allowed, ...)`), and the branch above still clears it
+once CarParams says the car does not support it.
+
+**Where the toggle lives:** Settings -> **Developer** -> "alpha longitudinal". Not under
+Vehicle -> Tesla, where every other switch in this document sits - this one is upstream's, not
+ours. Turning it on walks through a confirmation page; turning it off is a single tap. Writing
+the param straight into `Params` skips that confirmation, so do it only to restore a setting
+the driver already had, and say so.
+
+**The pattern to watch for:** three different files have now treated "no CarParams" as "car
+does not support it", and each time it cost a persistent setting silently. If you find a fourth,
+the question to ask is whether the code can tell those two apart at all.
 
 ## Updating from upstream sunnypilot
 This branch does **not** track upstream automatically. To pull in new sunnypilot master:
